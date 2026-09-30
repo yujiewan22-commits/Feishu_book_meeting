@@ -1,105 +1,217 @@
-# 飞书 user_access_token 跨关联组织日程验证项目
+# 飞书跨关联组织会议预约 v0.9.0
 
-这个项目先验证最关键的一件事：
-
-> A 企业固定真实用户通过 `user_access_token` 操作自己的主日历时，
-> 是否可以像 `lark-cli --as user` 一样，把关联组织 B 的用户加入日程。
-
-## 项目结构
+最终架构：
 
 ```text
-feishu_user_access_calendar/
-├── auth/
-│   ├── token_store.py
-│   └── user_auth.py
-├── services/
-│   ├── feishu_http.py
-│   └── calendar_service.py
-├── data/
-├── .env.example
-├── config.py
-├── main.py
-└── requirements.txt
+B 企业用户
+→ B 企业机器人
+→ 状态机
+→ B app 根据 sender.open_id 读取预约人资料
+→ A 企业固定用户 user_access_token
+→ contact/v3/users/search
+→ 找到 B 关联组织用户 external open_id
+→ A 用户 primary calendar
+→ 创建唯一 Event + 原生 VC
+→ 添加 B external attendee
 ```
 
-## 身份模型
+不再使用 Event A + Event B，也不再使用 third_party meeting_url 转接。
 
-旧方案：
+## 1. 安装
 
-```text
-APP_ID + APP_SECRET
-→ tenant_access_token
-→ 应用身份
-→ 应用日历
-```
-
-本项目：
-
-```text
-A 企业固定真实用户
-→ OAuth
-→ user_access_token
-→ A 用户主日历
-→ 创建 Event + 原生 VC
-→ 添加关联组织 B 用户
-```
-
-## 安装
-
-```bash
+```powershell
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-copy .env .env
+copy .env.example .env
 ```
 
 填写 `.env`：
 
 ```env
-FEISHU_APP_ID=cli_xxx
-FEISHU_APP_SECRET=xxx
-B_RELATED_USER_ID=ou_xxx
+APP_ID_A=cli_xxx
+APP_SECRET_A=xxx
+
+APP_ID_B=cli_xxx
+APP_SECRET_B=xxx
+
+B_TENANT_ID=7669xxxxxxxxxxxxxxx
+
+TIMEZONE=Asia/Shanghai
+OAUTH_SCOPES=calendar:calendar calendar:calendar:read contact:user:search
+JOIN_MEETING_PERMISSION=only_event_attendees
+ALLOW_ATTENDEES_START=true
 ```
 
-首次授权：
+`B_TENANT_ID` 建议填写。它来自 A 用户搜索 B 关联组织成员时的：
 
-```bash
+```json
+"meta_data": {
+  "tenant_id": "..."
+}
+```
+
+用于降低同名误匹配风险。
+
+## 2. A 企业首次用户授权
+
+```powershell
 python main.py auth
 ```
 
-验证当前身份：
+必须使用 A 企业负责创建会议的固定真实用户完成授权。
 
-```bash
+确认：
+
+```powershell
 python main.py whoami
 ```
 
-创建测试日程：
+## 3. 先测试关联组织搜索
 
-```bash
-python main.py create ^
-  --title "AB跨企业会议测试" ^
-  --start "2026-09-30 14:00" ^
-  --end "2026-09-30 15:00"
+```powershell
+python main.py search "万宇杰的测试机器人"
 ```
 
-也可以临时指定参与人：
+应看到：
 
-```bash
-python main.py create ^
-  --start "2026-09-30 14:00" ^
-  --end "2026-09-30 15:00" ^
-  --attendee-id "ou_xxx"
+```json
+{
+  "open_id": "ou_xxx",
+  "name": "万宇杰的测试机器人",
+  "is_cross_tenant": true,
+  "tenant_id": "..."
+}
 ```
 
-首次验证时，`B_RELATED_USER_ID` 请使用你已经通过
-`lark-cli --as user` 成功添加关联组织联系人时实际使用的那个 ID，
-不要直接拿 B 应用自己获得的 open_id 来替代。
+## 4. B 企业机器人配置
 
-成功标准：
+B 企业应用开启机器人、长连接事件订阅，并订阅：
 
 ```text
-1. Event 由 A 真实用户创建
-2. B 关联组织用户成功成为 attendee
-3. B 用户日历能看到同一个 Event
-4. A 创建者不入会时，B attendee 能否凭 allow_attendees_start=True 发起会议
+im.message.receive_v1
+```
+
+B 应用还需要：
+- 接收消息
+- 机器人发送消息
+- 根据本企业用户 open_id 查询用户资料
+
+具体 scope 以 API 返回的 required privilege 为准。
+
+## 5. 启动完整流程
+
+```powershell
+python main.py run
+```
+
+然后 B 用户给机器人发送：
+
+```text
+预约会议
+```
+
+状态机顺序：
+
+```text
+会议主题
+→ 开始时间
+→ 结束时间
+→ 自动身份解析
+→ 创建 A Event
+→ 添加 B external attendee
+→ 返回预约成功
+```
+
+示例：
+
+```text
+用户：预约会议
+机器人：请输入会议主题。
+
+用户：设备管理讨论会
+机器人：请输入开始时间，格式：YYYY-MM-DD HH:MM
+
+用户：2026-10-01 14:00
+机器人：请输入结束时间，格式：YYYY-MM-DD HH:MM
+
+用户：2026-10-01 15:00
+机器人：正在识别身份并创建会议……
+机器人：✅ 会议预约成功
+```
+
+## 6. 身份解析原则
+
+B 机器人收到的：
+
+```text
+sender.open_id
+```
+
+只属于 B 应用上下文，不能直接用于 A Calendar。
+
+正式链路是：
+
+```text
+B sender.open_id
+→ B app 查姓名/邮箱/手机号
+→ A user_access_token 按这些信息重新搜索
+→ A 应用上下文 external open_id
+→ A Calendar attendee
+```
+
+`related_user_service.py` 搜索优先级：
+
+```text
+enterprise_email
+→ email
+→ mobile
+→ name
+```
+
+并要求：
+
+```text
+is_cross_tenant = true
+```
+
+如果配置了 `B_TENANT_ID`，还必须 tenant_id 一致。
+
+如果仍出现多个候选人，程序会拒绝自动猜测。
+
+## 7. 当前会议设置
+
+创建原生 VC 时：
+
+```python
+"meeting_settings": {
+    "join_meeting_permission": "only_event_attendees",
+    "allow_attendees_start": True,
+}
+```
+
+现在 B 用户已经是真正的 Event attendee。
+
+下一步业务验证重点：
+
+```text
+A 创建人不进入会议
+→ B external attendee 点击会议
+→ 验证能否直接发起会议
+```
+
+如需临时放宽加入范围，可修改：
+
+```env
+JOIN_MEETING_PERMISSION=anyone_can_join
+```
+
+## 8. 常用命令
+
+```powershell
+python main.py auth
+python main.py whoami
+python main.py search "姓名"
+python main.py run
+python main.py logout-local
 ```

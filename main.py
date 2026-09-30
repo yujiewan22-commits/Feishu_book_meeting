@@ -1,18 +1,192 @@
 import argparse
+import json
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import lark_oapi as lark
+from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
 from auth.user_auth import UserAuth
-from config import B_RELATED_USER_ID, validate_config
-from services.calendar_service import CalendarService
+from config import (
+    APP_ID_B,
+    APP_SECRET_B,
+    TIMEZONE,
+    validate_a_config,
+    validate_b_config,
+)
+from services.booking_service import BookingService
+from services.message_service import send_text_to_chat
+from services.related_user_service import RelatedUserService
+from state.state_manager import StateManager
 
 
-def parse_local_datetime(text: str) -> datetime:
-    try:
-        return datetime.strptime(text, "%Y-%m-%d %H:%M")
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            "时间格式必须为：YYYY-MM-DD HH:MM，例如 2026-09-30 14:00"
+state_manager = StateManager()
+booking_service = BookingService()
+
+
+def parse_local_time(text: str) -> datetime:
+    dt = datetime.strptime(text.strip(), "%Y-%m-%d %H:%M")
+    return dt.replace(tzinfo=ZoneInfo(TIMEZONE))
+
+
+def handle_booking_message(
+    *,
+    chat_id: str,
+    sender_open_id: str,
+    text: str,
+):
+    text = text.strip()
+    state = state_manager.get(sender_open_id)
+
+    if text in {"取消", "取消预约", "cancel"}:
+        state_manager.reset(sender_open_id)
+        send_text_to_chat(chat_id, "已取消本次预约。")
+        return
+
+    if text in {"预约会议", "预约", "book"}:
+        state_manager.start(sender_open_id)
+        send_text_to_chat(chat_id, "请输入会议主题。")
+        return
+
+    if state.step == "idle":
+        send_text_to_chat(
+            chat_id,
+            "发送“预约会议”开始预约；发送“取消”可随时退出。",
         )
+        return
+
+    if state.step == "title":
+        if not text:
+            send_text_to_chat(chat_id, "会议主题不能为空，请重新输入。")
+            return
+
+        state_manager.set_title(sender_open_id, text)
+        send_text_to_chat(
+            chat_id,
+            "请输入开始时间，格式：YYYY-MM-DD HH:MM\n"
+            "例如：2026-10-01 14:00",
+        )
+        return
+
+    if state.step == "start":
+        try:
+            parse_local_time(text)
+        except ValueError:
+            send_text_to_chat(
+                chat_id,
+                "开始时间格式不正确，请使用：YYYY-MM-DD HH:MM",
+            )
+            return
+
+        state_manager.set_start(sender_open_id, text)
+        send_text_to_chat(
+            chat_id,
+            "请输入结束时间，格式：YYYY-MM-DD HH:MM",
+        )
+        return
+
+    if state.step == "end":
+        try:
+            start_at = parse_local_time(state.start_text)
+            end_at = parse_local_time(text)
+
+            if end_at <= start_at:
+                send_text_to_chat(
+                    chat_id,
+                    "结束时间必须晚于开始时间，请重新输入结束时间。",
+                )
+                return
+
+        except ValueError:
+            send_text_to_chat(
+                chat_id,
+                "结束时间格式不正确，请使用：YYYY-MM-DD HH:MM",
+            )
+            return
+
+        send_text_to_chat(chat_id, "正在识别身份并创建会议，请稍候……")
+
+        try:
+            result = booking_service.create_booking(
+                booker_open_id=sender_open_id,
+                title=state.title,
+                start_at=start_at,
+                end_at=end_at,
+            )
+
+            event = result["event"]
+            related_user = result["related_user"]
+
+            send_text_to_chat(
+                chat_id,
+                "✅ 会议预约成功\n"
+                f"主题：{state.title}\n"
+                f"开始：{state.start_text}\n"
+                f"结束：{text}\n"
+                f"参与人：{related_user['name']}\n"
+                f"日程链接：{event.get('app_link', '')}",
+            )
+            state_manager.reset(sender_open_id)
+
+        except Exception as e:
+            state_manager.reset(sender_open_id)
+            send_text_to_chat(
+                chat_id,
+                "❌ 会议预约失败\n"
+                f"{e}\n\n"
+                "本次状态已重置，请发送“预约会议”重新开始。",
+            )
+        return
+
+
+def on_message(data: P2ImMessageReceiveV1) -> None:
+    try:
+        event = data.event
+        message = event.message
+        sender = event.sender
+
+        if getattr(message, "message_type", "") != "text":
+            return
+
+        sender_open_id = sender.sender_id.open_id
+        chat_id = message.chat_id
+        text = (json.loads(message.content).get("text") or "").strip()
+
+        if not sender_open_id or not chat_id:
+            return
+
+        handle_booking_message(
+            chat_id=chat_id,
+            sender_open_id=sender_open_id,
+            text=text,
+        )
+
+    except Exception as e:
+        print(f"[MessageHandler] error: {e}")
+
+
+def run_bot():
+    validate_a_config()
+    validate_b_config()
+
+    user = UserAuth().get_user_info()
+    print(f"[A User] {user.get('name')} {user.get('open_id')}")
+
+    handler = (
+        lark.EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(on_message)
+        .build()
+    )
+
+    ws_client = lark.ws.Client(
+        APP_ID_B,
+        APP_SECRET_B,
+        event_handler=handler,
+        log_level=lark.LogLevel.INFO,
+    )
+
+    print("[Bot] B 企业机器人长连接启动。")
+    ws_client.start()
 
 
 def cmd_auth(_args):
@@ -20,38 +194,23 @@ def cmd_auth(_args):
 
 
 def cmd_whoami(_args):
-    info = UserAuth().get_user_info()
-    print("当前 user_access_token 对应用户：")
-    print(f"name     = {info.get('name')}")
-    print(f"open_id  = {info.get('open_id')}")
-    print(f"union_id = {info.get('union_id')}")
-    print(f"user_id  = {info.get('user_id')}")
-
-
-def cmd_create(args):
-    attendee_id = args.attendee_id or B_RELATED_USER_ID
-    if not attendee_id:
-        validate_config(require_attendee=True)
-
-    service = CalendarService()
-
-    result = service.create_event_with_attendee(
-        summary=args.title,
-        start_at=args.start,
-        end_at=args.end,
-        attendee_user_id=attendee_id,
-        description="由 Python 使用 A 企业固定用户的 user_access_token 创建。",
+    print(
+        json.dumps(
+            UserAuth().get_user_info(),
+            ensure_ascii=False,
+            indent=2,
+        )
     )
 
-    event = result["event"]
 
-    print("\n✅ 创建成功")
-    print(f"calendar_id = {result['calendar_id']}")
-    print(f"event_id    = {event.get('event_id')}")
-    print(f"summary     = {event.get('summary')}")
-    print(f"app_link    = {event.get('app_link')}")
-    print("\n✅ 已执行添加关联组织参与人请求")
-    print(result["attendee_result"])
+def cmd_search(args):
+    print(
+        json.dumps(
+            RelatedUserService().search(args.query),
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 def cmd_logout(_args):
@@ -60,32 +219,25 @@ def cmd_logout(_args):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="飞书 user_access_token 跨关联组织日程验证项目"
+        description="B 企业机器人交互 + A 企业用户身份创建跨组织会议"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_auth = sub.add_parser("auth", help="以 A 企业固定用户身份完成 OAuth 授权")
-    p_auth.set_defaults(func=cmd_auth)
+    p = sub.add_parser("auth")
+    p.set_defaults(func=cmd_auth)
 
-    p_who = sub.add_parser("whoami", help="查看当前 user_access_token 对应的用户")
-    p_who.set_defaults(func=cmd_whoami)
+    p = sub.add_parser("whoami")
+    p.set_defaults(func=cmd_whoami)
 
-    p_create = sub.add_parser(
-        "create",
-        help="在 A 用户主日历创建原生飞书会议，并添加关联组织 B 用户",
-    )
-    p_create.add_argument("--title", default="AB 企业跨组织会议测试")
-    p_create.add_argument("--start", required=True, type=parse_local_datetime)
-    p_create.add_argument("--end", required=True, type=parse_local_datetime)
-    p_create.add_argument(
-        "--attendee-id",
-        default="",
-        help="A 用户视角可识别的 B 关联组织用户 ID；不填则读取 .env",
-    )
-    p_create.set_defaults(func=cmd_create)
+    p = sub.add_parser("search")
+    p.add_argument("query")
+    p.set_defaults(func=cmd_search)
 
-    p_logout = sub.add_parser("logout-local", help="仅删除本地 token 文件")
-    p_logout.set_defaults(func=cmd_logout)
+    p = sub.add_parser("logout-local")
+    p.set_defaults(func=cmd_logout)
+
+    p = sub.add_parser("run")
+    p.set_defaults(func=lambda _args: run_bot())
 
     return parser
 

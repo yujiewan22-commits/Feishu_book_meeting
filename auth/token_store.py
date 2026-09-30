@@ -28,12 +28,14 @@ class TokenStore:
     def is_access_token_valid(token_data: dict, safety_seconds: int = 120) -> bool:
         if not token_data:
             return False
-        expires_at = int(token_data.get("expires_at", 0))
-        return bool(token_data.get("access_token")) and time.time() < expires_at - safety_seconds
+        return bool(token_data.get("access_token")) and (
+            time.time() < int(token_data.get("expires_at", 0)) - safety_seconds
+        )
 
     @staticmethod
     def is_refresh_token_valid(token_data: dict, safety_seconds: int = 120) -> bool:
         if not token_data:
             return False
-        refresh_expires_at = int(token_data.get("refresh_expires_at", 0))
-        return bool(token_data.get("refresh_token")) and time.time() < refresh_expires_at - safety_seconds
+        return bool(token_data.get("refresh_token")) and (
+            time.time() < int(token_data.get("refresh_expires_at", 0)) - safety_seconds
+        )
