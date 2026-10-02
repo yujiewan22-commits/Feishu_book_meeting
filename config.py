@@ -34,6 +34,16 @@ TOKEN_FILE = BASE_DIR / "data" / "user_token.json"
 OPEN_BASE = "https://open.feishu.cn"
 ACCOUNTS_BASE = "https://accounts.feishu.cn"
 
+DIFY_API_URL = os.getenv(
+    "DIFY_API_URL",
+    "http://localhost/v1/workflows/run",
+).strip()
+
+
+DIFY_API_KEY = os.getenv(
+    "DIFY_API_KEY",
+    "",
+).strip()
 
 def validate_a_config():
     missing = []
