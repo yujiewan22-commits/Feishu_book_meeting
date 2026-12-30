@@ -13,7 +13,14 @@ B 企业用户 → B 机器人 → 固定格式解析或 Dify 多轮对话
 
 **部署范围**　Ubuntu 的 `booking run` 常驻运行预约机器人和授权保活。同机独立运行[归档服务](#ubuntu-自动归档服务)，每 10 分钟搜索一次新妙记。原有 `listen` 仍只验证企业会议结束事件。
 
-**维护现有服务器**　直接查看[服务器目录结构](#服务器目录结构)、[日常更新代码](#日常更新代码)和[更新后验收](#更新后验收)。首次从旧版迁移时，按第 1～5 节执行。
+**维护现有服务器**　先看[运行检查](#运行检查)和[归档验收](#归档验收)。发布新版本见[日常更新代码](#日常更新代码)。首次部署按第 1～5 节配置预约，再按第 7 节安装归档服务。
+
+| Ubuntu 用户服务 | 入口 | 主要职责 |
+| --- | --- | --- |
+| [feishu-meeting.service](feishu-meeting.service) | `main.py booking run` | B 企业消息监听、固定格式或原 Dify 工作流解析、A 企业日程和授权保活 |
+| [feishu-archive.service](feishu-archive.service) | `main.py archive --poll --all-meetings --grant-manager --upload` | 搜索 A 企业固定用户拥有的会议妙记、授权应用、导出、生成和按项目上传 |
+
+两个进程独立运行，共用 Ubuntu 上 A 企业的 CLI 授权。Mac 只用于开发，正式轮询已经停用。旧系统服务 `feishu-booking-meeting.service` 保持停用。
 
 [安装](#1-安装) · [首次授权](#2-a-企业首次用户授权) · [关联组织搜索](#3-先测试关联组织搜索) · [机器人](#4-b-企业机器人配置) · [上线验收](#5-启动完整预约流程) · [会后归档](#7-会后妙记与归档) · [常用命令](#8-常用命令) · [排错](#9-常见问题) · [回滚](#10-回滚与日常更新) · [源码索引](#11-组件开发索引)
 
@@ -31,6 +38,50 @@ B 企业用户 → B 机器人 → 固定格式解析或 Dify 多轮对话
 | 6. 核对状态 | 服务器当地时间 11:21:25 启动。检查时新版为 `active/running`、`enabled`，重启次数为 0，有一条已建立的网络连接。旧版为 `inactive/disabled`，`Linger=yes`。 |
 
 当次未实测机器人消息往返、真实预约邀请、提醒送达、写入表格或整机重启恢复。业务验收方法见第 5.4 节。正常运行只需要一份 `booking run`，其中已包含授权保活线程。
+
+## 自动归档上线记录
+
+2026 年 12 月 30 日，归档版本 [`4eaa928`](https://github.com/yujiewan22-commits/Feishu_book_meeting/commit/4eaa92809230cf615ed79cae9b45f1c6f9987ab8) 上线。下列时间均为北京时间。
+
+| 环节 | 实际结果 |
+| --- | --- |
+| 发布 | Mac 经本机代理推送到 `integrated-meetings`。Ubuntu 直连 GitHub 超时，使用 SSH 传送增量 Git bundle 并快进更新。GitHub、Mac 和 Ubuntu 的提交一致。 |
+| 配置 | 保留原预约进程、Dify 地址和服务器 CLI 登录。通过 SSH 单独安装 `.env.deepseek`。用户身份和扫描范围与 Mac 一致，无需重新登录。 |
+| 预检 | 两端各通过 44 项离线测试。Ubuntu 实测可搜索妙记、查看应用已有的 `full_access`、读取两个项目表的必需字段。在 systemd 环境用模拟发言调用 DeepSeek，成功生成 Markdown 和 PDF。 |
+| 交接 | Mac 15:36 完成一轮搜索，确认仅有 1 条已完成任务，停止并卸载登录会话内的归档任务。核对 SQLite 完整性和传输前后的 SHA-256，仅迁移进度库。历史 TXT、Markdown、PDF 留在 Mac。 |
+| 运行 | 15:39:56 启动 Ubuntu 归档服务，沿用 15:16:46 起点，首轮跳过 1 份已处理妙记。15:49:57 第二轮完成，新增 0 份。两项用户服务均为 `active/running`、`enabled`，重启计数为 0，`Linger=yes`。 |
+
+此次未向正式表写入测试记录。待下一场属于两个项目之一的新会议完成后，按[归档验收](#归档验收)核对新增权限、逐字稿、分类和实际附件。
+
+## 运行检查
+
+以部署用户登录 Ubuntu，在以下目录执行。这里的命令只读取服务状态、提交和扫描进度，不触发模型或写表。
+
+```bash
+cd "$HOME/projects/feishu_meeting/Code"
+git -C feishumeeting_tool log -1 --oneline
+systemctl --user show feishu-meeting.service feishu-archive.service \
+  -p Id -p ActiveState -p SubState -p UnitFileState -p NRestarts
+loginctl show-user "$(id -un)" -p Linger
+journalctl --user -u feishu-archive.service -n 30 --no-pager
+```
+
+归档首次启动后，可只读查询进度库。每行依次显示扫描下限、上次成功扫描的起始时间、任务状态和数量。相同范围内多个状态会分行展示。
+
+```bash
+.venv/bin/python -B - <<'PY'
+import sqlite3
+with sqlite3.connect("file:data/feishu/.archive.sqlite3?mode=ro", uri=True) as db:
+    for row in db.execute("""
+        SELECT c.scan_from, c.last_success, j.state, count(j.token)
+        FROM checkpoints AS c LEFT JOIN jobs AS j ON c.scope = j.scope
+        GROUP BY c.scope, j.state ORDER BY c.last_success DESC
+    """):
+        print(*row)
+PY
+```
+
+`last_success` 在整轮搜索、分页和入队完成后更新。判断上传是否成功还要查看任务状态和飞书记录。日志可能带有妙记链接和记录 ID，分享排错信息前请脱敏。
 
 ## 服务器目录结构
 
@@ -68,7 +119,26 @@ B 企业用户 → B 机器人 → 固定格式解析或 Dify 多轮对话
     └── feishu-meeting.service             systemd 实际加载的副本
 ```
 
-两份新 `.env` 的权限为 `600`，`.lark-cli/` 为 `700`。三者都在仓库目录内，已由 Git 忽略。不要用 `git clean -fdx` 清理线上目录，也不要删除整个组件再克隆。更新服务模板后需单独同步已安装的副本。
+### 密钥与版本控制
+
+下列路径相对 `feishumeeting_tool/`。实际配置由部署用户保管。更新服务模板后需单独同步已安装的副本。
+
+| 本机文件 | 内容 | Ubuntu 权限 |
+| --- | --- | --- |
+| `.env` | A 企业应用凭证、CLI 路径和两个项目表链接 | `600` |
+| `booking/.env` | B 企业应用凭证、预约参数、Dify 地址和密钥 | `600` |
+| `.env.deepseek` | 纪要专用 `DEEPSEEK_API_KEY` 和模型名 | `600` |
+| `.lark-cli/` | 飞书 CLI 配置及授权相关数据，由 CLI 管理 | `700` |
+
+Git 只提交三份配置模板，密钥字段留空。发布前在 `Code` 目录核对，第一条命令应列出忽略规则，第二条应无输出。再检查待提交文件列表，避免将真实凭证写进代码或文档。
+
+```bash
+git -C feishumeeting_tool check-ignore -v .env booking/.env .env.deepseek .lark-cli/
+git -C feishumeeting_tool ls-files -- .env booking/.env .env.deepseek .lark-cli/
+git -C feishumeeting_tool diff --cached --name-only
+```
+
+本次核对了三个远端分支可达的 6 次提交，未匹配到本机两套飞书 App Secret、Dify API Key 或 DeepSeek API Key。该结论仅覆盖当次核对的版本和密钥。部署时通过 SSH 单独配置密钥，不复制 Mac 的登录凭证。不要用 `git clean -fdx` 清理线上目录，也不要删除整个组件再克隆。
 
 ## 1. 安装
 
@@ -80,7 +150,7 @@ B 企业用户 → B 机器人 → 固定格式解析或 Dify 多轮对话
 | 旧项目目录 | `/home/bobo/projects/feishu_booking_meeting_app` |
 | 旧服务（系统级） | `feishu-booking-meeting.service`，使用 `sudo systemctl` |
 | 新项目工作目录 | `/home/bobo/projects/feishu_meeting/Code` |
-| 新服务（用户级） | `feishu-meeting.service`，使用 `systemctl --user` |
+| 用户级服务 | `feishu-meeting.service` 和 `feishu-archive.service`，使用 `systemctl --user` |
 | 操作系统与工具 | Ubuntu 26.04.1 LTS，x86_64，Python 3.14.4，Git 2.53.0，飞书 CLI 1.0.100 |
 
 下文除注明 Mac 外，均以 Ubuntu 的 `bobo` 用户执行。不要用 `sudo` 运行项目、管理新版用户服务或登录飞书 CLI。若变更部署路径，请同步核对预部署脚本、迁移工具和服务单元中的路径。
@@ -199,17 +269,21 @@ cd "$HOME/projects/feishu_meeting/Code"
 .venv/bin/python feishumeeting_tool/main.py status
 ```
 
-**预约与归档共用账号**　首次上线采用设备授权，以下命令使用相同的 13 项权限，在终端等待用户确认。用 A 企业持有日历的固定用户打开飞书授权链接。不要将授权链接、设备码或登录令牌写进文档和日志。
+**预约与归档共用账号**　首次预约部署申请了 13 项权限。以下命令适用于新环境，在原有范围上补充妙记搜索、详情、协作者查询和新增权限。已有登录且功能正常时跳过此步。重新授权前保留账号其他业务所需的权限。用 A 企业持有日历的固定用户打开飞书授权链接。不要将授权链接、设备码或登录令牌写进文档和日志。
 
 ```bash
 export LARKSUITE_CLI_CONFIG_DIR="$PWD/feishumeeting_tool/.lark-cli"
 scopes="calendar:calendar calendar:calendar:read contact:user:search offline_access"
 scopes="$scopes base:app:read base:table:read base:field:read base:record:read base:record:create"
 scopes="$scopes docs:document.media:upload drive:file:upload wiki:node:retrieve wiki:node:read"
+scopes="$scopes minutes:minutes.search:read minutes:minutes.basic:read"
+scopes="$scopes docs:permission.member:retrieve docs:permission.member:create"
 .tools/lark-cli auth login --scope "$scopes"
 .venv/bin/python feishumeeting_tool/main.py booking whoami
 .venv/bin/python feishumeeting_tool/main.py booking status
 ```
+
+**归档权限边界**　A 企业用户还需有权管理目标妙记的协作者、读取项目表并新增记录。应用已有较低权限时，升级需要 `docs:permission.member:update` 或等效权限。按需在上方登录命令前把该权限加入 `scopes`，并确认应用已开通。A 应用另需应用身份的 `minutes:minutes.transcript:export`。本次服务器未单独列出更新协作者权限，实测妙记已有可管理权限，升级较低角色的路径尚未实测。
 
 **仅使用预约功能**　全新环境可改用 `.venv/bin/python feishumeeting_tool/main.py booking auth`。该命令在当前可读权限上追加日历、关联组织搜索和离线访问权限。若已有账号还承担其他业务，重新授权前先核对现有权限，保留仍需使用的范围。
 
@@ -374,6 +448,19 @@ systemctl --user is-active feishu-meeting.service
 
 ## 7. 会后妙记与归档
 
+### 归档执行顺序
+
+入口见 [main.py](main.py)，轮询和队列见 [auto_archive.py](auto_archive.py)。正式服务持续运行，启动即查询一次，此后每 10 分钟查询一次。不限标题，按妙记标识识别每次录制，即使复用同一个会议号也能分别归档。
+
+| 阶段 | 执行身份与处理方式 | 结果 |
+| --- | --- | --- |
+| 发现 | A 企业固定用户使用 `minutes +search --owner-ids me` 分页搜索，再读取详情，核对所有者、来源为会议及创建时间 | 仅参会、非本人拥有、非会议来源的妙记被排除。没有生成妙记的会议无法通过此流程发现 |
+| 入队 | 在 SQLite 写入 `pending`，再交给单个后台线程串行执行 | 搜索与生成可同时进行，同一范围内同一 `minute_token` 只入队一次 |
+| 授权 | A 用户查协作者，按应用 `appid` 新增或升级，回查确认 `full_access` | 已具备可管理权限时直接跳过授权写入 |
+| 导出 | A 应用使用 `--as bot` 导出含发言人和时间的 TXT，已有非空逐字稿优先复用 | `data/feishu/transcripts/`，首行保存妙记链接，不下载音视频 |
+| 生成 | 新纪要通过 DeepSeek 整理，已有同名 Markdown 直接复用。核对文内妙记标识后渲染 PDF | `data/feishu/meeting_minutes/<minute_token>.md` 和同名 PDF |
+| 分发 | A 用户按 Markdown 的「项目分类」选择项目表并按原始链接查重 | 生产管控平台与阿城项目分别写入对应表。其他会议留在 Ubuntu。已有记录跳过 |
+
 ### 独立配置 DeepSeek
 
 Ubuntu 上的预约服务继续使用原 Dify 工作流。生成纪要的机器需要另外配置 DeepSeek。在 `Code` 目录执行以下命令。已有配置时直接编辑文件。
@@ -391,7 +478,7 @@ nano feishumeeting_tool/.env.deepseek
 
 ### Ubuntu 自动归档服务
 
-预约与归档共用本机 A 企业 CLI 登录。先核对下节的用户权限和应用权限、两个项目表链接、DeepSeek 配置及 `Linger=yes`。可用 `systemctl --user status feishu-meeting.service` 检查预约保活服务。
+预约与归档共用本机 A 企业 CLI 登录。先核对[第 2 节](#2-a-企业首次用户授权)的用户权限和应用权限、两个项目表链接、DeepSeek 配置及 `Linger=yes`。可用 `systemctl --user status feishu-meeting.service` 检查预约保活服务。
 
 **迁移已有进度**　确认原机器没有正在处理的任务，停止原轮询。通过 SSH 安全传送 `data/feishu/.archive.sqlite3` 的 SQLite 备份到新机相同相对路径，权限设为 600。仅在目标库不存在、两端应用与用户一致、筛选及上传参数一致时直接接续。该库只记录任务和进度，历史 TXT、Markdown、PDF 仍留在原机。不要同时运行两台机器的归档任务。首次全新部署没有进度库时从启动时刻开始。
 
@@ -415,11 +502,36 @@ journalctl --user -u feishu-archive.service -n 30 --no-pager
 
 核对日志中的搜索起点和「本轮搜索完成」。已有任务应显示「重复妙记，已跳过」。若需暂停归档，执行 `systemctl --user disable --now feishu-archive.service`，预约服务可继续运行。恢复时执行 `systemctl --user enable --now feishu-archive.service`。切回 Mac 前先同步最新进度，保留两边的原始备份。
 
+### 归档验收
+
+优先利用下一场真实项目会议验证，正式环境会修改妙记权限、调用付费接口并写入项目表。用 `journalctl --user -u feishu-archive.service -f` 跟踪处理过程。
+
+1. 在飞书确认固定用户拥有这份妙记，且转写已生成。记录链接中的 `minute_token`，用它核对各阶段产物。
+2. 查找「发现新的会议妙记，已加入本地队列」「已核实应用可管理权限」「已取得 TXT」。等待纪要生成。10 分钟是搜索间隔，实际耗时还包括飞书索引、排队、转写就绪和模型调用。
+3. 打开服务器上的 Markdown 与 PDF，核对原始链接、会议主题、议题目录、成段正文和核心待办。正文应保留业务日期，去掉发言时间戳。核对分类和「多维表格主题」。
+4. 对项目会议，核对「已上传 PDF」和「归档完成」，到对应表确认原始链接唯一、短标题正确、PDF 能打开。对其他会议，预期出现「其他会议未配置目标表，已跳过」，两个项目表均无新增。
+5. 按[运行检查](#运行检查)查看进度。下轮可能显示新增 0 份，进程内已见过的妙记会提前过滤。重启后再次搜索到已入库妙记时才可能打印「重复妙记，已跳过」。
+
+### 进度与故障恢复
+
+`data/feishu/.archive.sqlite3` 中的 `checkpoints` 保存扫描下限和上次成功搜索时间，`jobs` 以范围和妙记标识作为联合主键。范围区分应用、用户、标题条件、上传开关和轮询模式。本机通过 `.archive.lock` 防止重复启动，跨机器没有共用锁。
+
+| 任务状态 | 含义 | 恢复操作 |
+| --- | --- | --- |
+| `pending` | 已入队、正在执行，或上次中断 | 先看日志。中断后按原参数启动会继续处理 |
+| `failed` | 重试耗尽，或遇到应先修复的权限、配置错误 | 修复后等其他任务完成，执行 `systemctl --user restart feishu-archive.service`。同一范围的失败任务会重新入队 |
+| `done` | 已完成当前模式的处理，包括其他会议留存和已有记录跳过 | 要补录被删除的表格记录时，按第 7.3 节单独上传 Markdown |
+| `skipped` | 执行时复核发现已不在选定范围内 | 核对所有者、来源和标题条件 |
+
+普通暂时性处理错误会按 5、15、30、60、120、240 秒间隔重试，最多执行 7 次。DeepSeek 配置错误及部分飞书权限错误会直接记为失败。下一轮搜索不会自动重跑同一条失败任务。归档进程异常退出时，systemd 等待 120 秒再启动。进程正常运行但单条任务失败时，需根据日志处理。授权保活提醒只覆盖授权健康状况。
+
+**历史补漏**　全新范围从第一次启动时间开始，可在首次命令末尾附加 `--since 2026-12-30T15:16:46+08:00` 指定含时区的过去时间。已有范围沿用数据库进度，再传 `--since` 不会改写起点。每轮成功后扫描下限取原下限与本轮开始前 24 小时两者中的较晚时间。断电后从保留的下限继续扫描。超过重叠窗口才被飞书索引的妙记可能漏检，可按第 7.1～7.3 节补录。不要删除进度库来触发重跑。
+
 ### Mac 测试妙记自动归档
 
-Ubuntu 接管后请勿在 Mac 同时启动正式归档。
+Ubuntu 正式运行时保持 Mac 轮询关闭。下列命令只用于独立测试环境或完成停机交接后的接管。
 
-**默认轮询范围**　程序启动后立即通过[飞书 CLI 妙记搜索](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-minutes-search.md)查询一次，随后每 10 分钟查询一次。只处理登录用户拥有、来源为会议的妙记。默认不限标题、不限运行时长。仅参会且不拥有的妙记、上传的音视频和其他录音均跳过。无需订阅事件。
+默认使用[飞书 CLI 妙记搜索](https://github.com/larksuite/cli/blob/main/skills/lark-meeting/references/lark-minutes-search.md)，无需订阅事件。
 
 1. 在 Mac 用 A 企业日历用户登录。核对用户权限 `minutes:minutes.search:read`、`minutes:minutes.basic:read`、`docs:permission.member:retrieve` 和 `docs:permission.member:create`，并保留项目表权限。升级已有协作者还需 `docs:permission.member:update` 或等效权限。首次部署预约服务时申请的 13 项权限不包含上述妙记及协作者权限。
 2. 当前用户需要有权管理目标妙记的协作者。A 应用需具备应用身份的 `minutes:minutes.transcript:export`。确认已配置独立的 DeepSeek 密钥。
@@ -428,8 +540,6 @@ Ubuntu 接管后请勿在 Mac 同时启动正式归档。
 ```bash
 .venv/bin/python -u feishumeeting_tool/main.py archive --all-meetings --grant-manager --upload
 ```
-
-**历史补漏**　全新范围从第一次启动时间开始，可在首次命令末尾附加 `--since 2026-12-30T15:16:46+08:00` 指定包含时区的起点。已有范围沿用原进度。程序在 SQLite 保存首次起点。整轮分页查询成功且所有发现的任务已持久化后才推进扫描进度。下一轮最早回看上次成功扫描前 24 小时，同时保留首次起点下限。中断数天后重启，会从保存的进度继续查找停机期间生成的妙记，并复用队列查重。尚未入队、且在 24 小时重叠窗口过后才被飞书索引的妙记可能需要手动补录。
 
 **本机运行记录**　首次全量轮询的起点为 2026-12-30 15:16:46（北京时间），当次补录 1 份，随后重启复查命中去重。测试期间使用 Mac 登录会话内的 launchd 任务，退出登录后需重新启动。保持项目磁盘已挂载，不要同时开启第二个归档进程。以下命令在本机 `Code` 目录执行，运行描述文件与日志均保存在 Git 仓库外。
 
@@ -445,7 +555,7 @@ launchctl bootout "gui/$(id -u)/local.feishumeeting.minutes-archive"
 ```
 
 ```bash
-# 重新登录或维护完成后，确认任务未运行再启动
+# 仅在 Ubuntu 已停止归档且最新进度已迁回 Mac 后执行
 launchctl bootstrap "gui/$(id -u)" "$PWD/data/feishu/local.feishumeeting.minutes-archive.plist"
 ```
 
@@ -455,7 +565,7 @@ launchctl bootstrap "gui/$(id -u)" "$PWD/data/feishu/local.feishumeeting.minutes
 
 程序用当前应用的 `appid` 回查协作者，缺失时[新增](https://open.feishu.cn/document/server-docs/docs/permission/permission-member/create.md)，权限较低时[升级](https://open.feishu.cn/document/server-docs/docs/permission/permission-member/update.md)，确认 `full_access` 后才以应用身份[导出转写](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/minutes-v1/minute-transcript/get.md)。生成事件和转写可下载可能存在时间差，飞书错误码 `2091003` 表示尚未就绪。暂时失败时依次等待 5、15、30、60、120、240 秒重试。监听窗口结束后等待已接收任务完成。
 
-任务记录保存在 `data/feishu/.archive.sqlite3`，按应用、用户、筛选条件和上传模式隔离，以妙记标识去重。下次用相同参数启动会重试失败或未完成的任务。已完成的本地任务不会因为改加 `--upload` 自动补传，补传单份纪要见第 7.3 节。请勿在 Mac 和 Ubuntu 同时启动同一 A 应用的长连接测试。
+切换 `--upload` 会产生独立的扫描范围。要补传已有本地纪要，使用第 7.3 节的单份上传命令。
 
 ### 7.1 会议事件和逐字稿
 
@@ -485,7 +595,17 @@ read -r -p "生成的会议纪要 Markdown 路径 " md
 .venv/bin/python feishumeeting_tool/main.py pdf "$md"
 ```
 
-Markdown 默认输出在 `data/feishu/meeting_minutes/`。程序从 `data/feishu/妙记清单.md` 匹配原名、时间和所有者。仅部署代码时清单为空，新导出的纪要可能缺少这部分元信息。上传前检查「项目分类」「多维表格主题」和妙记链接。独立 `pdf` 命令用于本地预览，上传命令会自行生成附件。
+生成逻辑见 [meeting_summary.py](meeting_summary.py)，逐阶段提示词见[提示词汇总](meeting_summary_prompts.md)。每次请求带系统提示词、当次任务和 JSON 结构要求。
+
+| 阶段 | 传入材料与处理规则 |
+| --- | --- |
+| 分段提取 | 每段最多 12,000 个字符，优先从后半段的空行、换行处分割。第二段起优先携带最近的概览、议题要点与待办，前文草稿上限 6,500 个字符，空间不足时改用简纲 |
+| 合并 | 多段时每组最多 5 段，按要点和待办编号归并，同一议题合并，多组继续合并。单段跳过此步 |
+| 改写 | 按议题编号将事实改写为连贯段落，议题目录与正文同序 |
+| 待办 | 结合概览、正文和任务填写负责方及完成时间。目标为 3～5 项，不足时据实记录。提示词要求区分跟踪日期与交付期限，缺失字段留空。程序不替模型纠正业务判断 |
+| 分类与标题 | 结合原名、概览、正文，一次输出「项目分类」和「多维表格主题」。上传时直接读取 Markdown，无需再次调用模型 |
+
+Markdown 默认输出在 `data/feishu/meeting_minutes/`。程序从 `data/feishu/妙记清单.md` 匹配原名、时间和所有者。自动归档还会从妙记详情补充标题和时长。清单缺失时，会议开始时间可能为空，程序不会用妙记创建时间替代。独立 `pdf` 命令用于本地预览，上传命令会自行生成附件。
 
 ### 7.3 新增多维表格记录
 
@@ -506,7 +626,13 @@ Markdown 默认输出在 `data/feishu/meeting_minutes/`。程序从 `data/feishu
 .venv/bin/python feishumeeting_tool/main.py 上传多维表格 data/feishu/meeting_minutes_batch/*.md
 ```
 
-目标子表必须有「会议主题」文本列、「会议原始链接」文本或超链接列、「会议纪要（视频/文档）」附件列。主题优先使用「多维表格主题」，缺失时回退到妙记原名。「其他会议」只保留在本地。按目标表中原始链接的 `minute_token` 查重，已有记录一律跳过，不改标题、不补附件。
+| Markdown「项目分类」 | A 企业配置中的子表地址 | 上传行为 |
+| --- | --- | --- |
+| 生产管控平台项目 | `FEISHU_BITABLE_PRODUCTION_URL` | 写入生产项目子表 |
+| 阿城污水治理数据智能治理平台 | `FEISHU_BITABLE_ACHENG_URL` | 写入阿城项目子表 |
+| 其他会议 | 无 | 保留在本地，不写表 |
+
+缺失或无法识别的分类会报错。目标子表必须有「会议主题」文本列、「会议原始链接」文本或超链接列、「会议纪要（视频/文档）」附件列。主题优先使用「多维表格主题」，缺失时回退到妙记原名。「其他会议」只保留在本地。按目标表中原始链接的 `minute_token` 查重，已有记录一律跳过，不改标题、不补附件。
 
 | 飞书必需列 | 列类型 | 新建记录时的数据来源 |
 | --- | --- | --- |
@@ -534,9 +660,11 @@ Markdown 默认输出在 `data/feishu/meeting_minutes/`。程序从 `data/feishu
 | 查看关联组织候选人 | `.venv/bin/python feishumeeting_tool/main.py booking search "姓名"` |
 | 前台运行，仅在其他监听已停止时使用 | `.venv/bin/python feishumeeting_tool/main.py booking run` |
 | 单次验证授权，禁用提醒 | `.venv/bin/python feishumeeting_tool/main.py auth-keepalive --force --no-notify` |
-| 实时查看新服务日志 | `journalctl --user -u feishu-meeting.service -f` |
-| 重启新服务 | `systemctl --user restart feishu-meeting.service` |
-| 临时停止新服务 | `systemctl --user stop feishu-meeting.service` |
+| 跟踪归档日志 | `journalctl --user -u feishu-archive.service -f` |
+| 临时停止或恢复归档 | `systemctl --user stop feishu-archive.service` 或 `systemctl --user start feishu-archive.service` |
+| 实时查看预约日志 | `journalctl --user -u feishu-meeting.service -f` |
+| 重启预约服务 | `systemctl --user restart feishu-meeting.service` |
+| 临时停止预约服务 | `systemctl --user stop feishu-meeting.service` |
 | 查看旧系统服务 | `systemctl status feishu-booking-meeting.service --no-pager` |
 
 ## 9. 常见问题
@@ -545,11 +673,17 @@ Markdown 默认输出在 `data/feishu/meeting_minutes/`。程序从 `data/feishu
 | --- | --- |
 | 终端正常，systemd 无法读取授权 | 确认运行用户是 `bobo`、`LARK_CLI=.tools/lark-cli`、组件配置目录一致，再运行第 5.2 节预检。不要用 root 重新授权 |
 | 需要频繁登录 | 检查 `offline_access`、应用刷新设置、服务器时间、保活日志及刷新期限。终端出现 `needs_refresh` 时先运行强制只读检查 |
-| 授权过期，服务停止重启 | 重新运行 `booking auth` 和 `booking status`。确认用户无误后执行下方恢复命令 |
+| 授权过期 | 以原 Ubuntu 用户按第 2 节恢复同一 A 企业账号，保留归档和项目表权限。运行 `auth-keepalive --force --no-notify`，核对预约和归档日志后再恢复受影响的服务 |
+| 运行正常却没发现新会议 | 检查飞书是否已生成妙记、所有者是否为授权用户、来源是否为会议、创建时间是否在扫描范围内。看 `last_success` 是否推进 |
+| 找到妙记但没有 TXT | 依次核对协作者管理权限、应用的 `full_access`、应用导出权限及转写就绪状态。发现已有低权限角色时，检查更新协作者权限 |
+| 有 TXT 但没有纪要 | 查归档日志的 DeepSeek HTTP 状态、余额、密钥文件权限和模型名。修复后按[进度与故障恢复](#进度与故障恢复)重试 |
+| 有 PDF 但项目表没有记录 | 检查 Markdown 项目分类、是否开启上传、表格链接及必需列，再按妙记原始链接查重。其他会议只在本地保存 |
 | 预约机器人无回复或对话断续 | 检查 B 机器人凭证、事件订阅、应用可用范围及旧服务、PyCharm 是否仍在监听 |
 | 固定格式成功，自然语言失败 | 检查 Ubuntu 上的 Dify 地址、工作流密钥和输入输出字段。若 Dify 运行在容器里，核对宿主机端口 |
 | 提醒未收到 | 核对 A 机器人发送权限、接收人所属应用、可用范围及服务日志，使用「测试授权提醒」验证 |
-| 新服务反复退出 | 先看最近 100 行日志、CLI 路径、A 用户授权和配置文件读权限。修复后再解除重启限制 |
+| 预约服务反复退出 | 先看最近 100 行日志、CLI 路径、A 用户授权和配置文件读权限。修复后再解除重启限制 |
+
+以下命令仅用于修复后恢复预约服务。归档任务的恢复方法见[进度与故障恢复](#进度与故障恢复)。
 
 ```bash
 systemctl --user reset-failed feishu-meeting.service
@@ -575,7 +709,7 @@ sudo systemctl enable --now feishu-booking-meeting.service
 sudo systemctl status feishu-booking-meeting.service --no-pager
 ```
 
-旧服务需要自己的有效用户授权。回滚不会撤销新服务已创建的日程、已发送的邀请或已上传的表格记录。
+旧服务需要自己的有效用户授权。回滚不会撤销新服务已创建的日程、已发送的邀请或已上传的表格记录。若继续保留新归档服务，需按第 2.2 节为新项目单独启用授权保活定时器，旧预约服务使用的是另一套凭证。
 
 ### 日常更新代码
 
@@ -593,7 +727,7 @@ git push origin integrated-meetings
 git log -1 --oneline
 ```
 
-**第二步，在 Ubuntu 拉取。** 用 `bobo` 登录，在 `Code` 工作目录执行。先记录更新前的版本，确认当前分支与本地改动。以下命令在分支不对、工作区有改动或无法快进时停止。遇到异常先排查，不要强制覆盖。
+**第二步，在 Ubuntu 拉取。** 如服务器连接 GitHub 超时，改用[通过 SSH 传送 Git 提交](#通过-ssh-传送-git-提交)，完成后继续第三步。 用 `bobo` 登录，在 `Code` 工作目录执行。先记录更新前的版本，确认当前分支与本地改动。以下命令在分支不对、工作区有改动或无法快进时停止。遇到异常先排查，不要强制覆盖。
 
 ```bash
 (
@@ -610,7 +744,7 @@ git log -1 --oneline
 )
 ```
 
-确认服务器提交号与 Mac 一致。**只更新文档时到此结束，无需重启。** 修改运行代码或依赖时，先等现有预约对话结束，安排维护窗口。普通更新保留两份 `.env`、CLI 授权和业务数据，不需重新执行 `--prepare`、`setup` 或用户授权。
+确认服务器提交号与 Mac 一致。**只更新文档时到此结束，无需重启。** 修改运行代码或依赖时，先等现有预约对话结束，安排维护窗口。普通更新保留 `.env`、`booking/.env`、`.env.deepseek`、CLI 授权和业务数据，不需重新执行 `--prepare`、`setup` 或用户授权。
 
 **第三步，更新依赖并检查。** 从本节开始均在 Ubuntu 执行。检查失败时不要重启，先核对报错和当前服务状态。
 
@@ -643,7 +777,7 @@ diff -u "$HOME/.config/systemd/user/feishu-meeting.service" feishumeeting_tool/f
 )
 ```
 
-**第四步，重启新版。** 确认上述检查通过、旧系统服务仍然停止后执行。重启会清空未完成的内存会话。
+**第四步，只重启受影响的服务。** 预约代码或共用模块有变动时，确认上述检查通过、旧系统服务仍然停止后执行下列命令。预约重启会清空未完成的内存会话。
 
 ```bash
 test "$(systemctl show feishu-booking-meeting.service -p ActiveState --value)" = inactive && \
@@ -651,6 +785,57 @@ test "$(systemctl show feishu-booking-meeting.service -p ActiveState --value)" =
 ```
 
 归档代码更新后，等待当前任务完成，再执行 `systemctl --user restart feishu-archive.service`。若仅更新归档，无需重启预约服务。若归档模板也变更，先按上文比对、校验和安装模板的步骤将单元名替换为 `feishu-archive.service`。
+
+### 通过 SSH 传送 Git 提交
+
+适用于 Ubuntu 无法直连 GitHub、Mac 已推送且可连接服务器的情况。仅限同一仓库、同一分支的快进升级。先在 Ubuntu 的 `Code` 目录执行 `git -C feishumeeting_tool rev-parse HEAD`，复制完整提交号。以下命令在 Mac 的 `Code` 目录执行，输入上一步的提交号和已核对的 SSH 目标。只传送两个版本之间的 Git 对象。
+
+```bash
+(
+  set -eu
+  cd feishumeeting_tool
+  read -r -p "Ubuntu 当前完整提交号 " before
+  read -r -p "SSH 目标（用户@主机） " server
+  test "$(git branch --show-current)" = integrated-meetings
+  test -z "$(git status --porcelain)"
+  git fetch --no-tags origin refs/heads/integrated-meetings:refs/remotes/origin/integrated-meetings
+  target=$(git rev-parse HEAD)
+  test "$target" = "$(git rev-parse origin/integrated-meetings)"
+  test "$before" = "$(git rev-parse --verify "$before^{commit}")"
+  test "$target" != "$before"
+  git merge-base --is-ancestor "$before" "$target"
+  tmp=$(mktemp -d)
+  trap 'rm -f "$tmp/update.bundle" && rmdir "$tmp"' EXIT
+  git bundle create "$tmp/update.bundle" "$before..refs/heads/integrated-meetings"
+  ssh "$server" 'umask 077 && set -C && cat > "$HOME/feishu-update.bundle"' < "$tmp/update.bundle"
+  echo "目标提交号 $target"
+)
+```
+
+如果目标文件已存在，先核实上一次操作，避免覆盖。回到 Ubuntu，输入 Mac 打印的目标提交号。只有校验成功且工作区无改动时才快进。请保留版本号用于验收。
+
+```bash
+(
+  set -eu
+  cd "$HOME/projects/feishu_meeting/Code/feishumeeting_tool"
+  read -r -p "Mac 确认的目标提交号 " target
+  bundle="$HOME/feishu-update.bundle"
+  test "$(git branch --show-current)" = integrated-meetings
+  test "$(git remote get-url origin)" = https://github.com/yujiewan22-commits/Feishu_book_meeting.git
+  test -z "$(git status --porcelain)"
+  before=$(git rev-parse HEAD)
+  git bundle verify "$bundle"
+  git fetch --no-tags "$bundle" refs/heads/integrated-meetings
+  test "$(git rev-parse FETCH_HEAD)" = "$target"
+  git merge-base --is-ancestor "$before" "$target"
+  git merge --ff-only "$target"
+  test "$(git rev-parse HEAD)" = "$target"
+  git diff --name-status "$before" HEAD
+  unlink "$bundle"
+)
+```
+
+这组命令更新本地分支。Ubuntu 的远端跟踪引用可能暂时落后，网络恢复后运行 `git -C feishumeeting_tool fetch origin`。以 GitHub 和 Ubuntu 的完整提交号核对结果。仅更新文档时无需重启。
 
 ### 更新后验收
 
@@ -664,9 +849,15 @@ journalctl --user -u feishu-meeting.service -n 50 --no-pager
 journalctl --user -u feishu-archive.service -n 30 --no-pager
 ```
 
-核对新服务为 `active/running`、`enabled`，重启次数没有持续增长，旧服务为 `inactive/disabled`，并且 `Linger=yes`。检查最新启动日志，再按第 5.4 节用「预约会议」和「取消」验证消息往返。若更新导致预约不可用，保留更新前后的提交号和错误日志，再按[回滚到旧预约服务](#回滚到旧预约服务)恢复。
+核对预约和归档两项用户服务均为 `active/running`、`enabled`，重启次数没有持续增长，旧服务为 `inactive/disabled`，并且 `Linger=yes`。检查最新启动日志，再按第 5.4 节用「预约会议」和「取消」验证消息往返。若更新导致预约不可用，保留更新前后的提交号和错误日志，再按[回滚到旧预约服务](#回滚到旧预约服务)恢复。
 
 ## 11. 组件开发索引
+
+在 Mac 或 Ubuntu 的 `Code` 目录运行离线回归测试。更改归档逻辑时重点检查分页、进度恢复、重复任务和上传条件。更改模型提示词时同步维护 [meeting_summary_prompts.md](meeting_summary_prompts.md)，实际运行的提示词位于 [meeting_summary.py](meeting_summary.py)。
+
+```bash
+.venv/bin/python -B -m unittest discover -s feishumeeting_tool
+```
 
 | 文件 | 职责 |
 | --- | --- |
@@ -680,7 +871,7 @@ journalctl --user -u feishu-archive.service -n 30 --no-pager
 | [auto_archive.py](auto_archive.py) · [test_auto_archive.py](test_auto_archive.py) | 妙记定时搜索、生成事件、应用管理权限、导出与归档队列和离线测试 |
 | [meeting_summary.py](meeting_summary.py) · [DeepSeek 测试](test_deepseek.py) · [提示词](meeting_summary_prompts.md) | 分段整理、合并、段落改写、待办、项目分类及短标题 |
 | [meeting_pdf.py](meeting_pdf.py) · [upload_bitable.py](upload_bitable.py) | 纪要排版、查重及上传 |
-| [prepare_ubuntu.sh](prepare_ubuntu.sh) · [import_booking_env.py](import_booking_env.py) · [feishu-meeting.service](feishu-meeting.service) | 预检、依赖安装、旧配置迁移和用户级服务模板 |
+| [prepare_ubuntu.sh](prepare_ubuntu.sh) · [import_booking_env.py](import_booking_env.py) · [feishu-meeting.service](feishu-meeting.service) · [feishu-archive.service](feishu-archive.service) | 预检、依赖安装、旧配置迁移和用户级服务模板 |
 | [test_booking.py](test_booking.py) · [test_auth_manager.py](test_auth_manager.py) · [test_upload_bitable.py](test_upload_bitable.py) · [test_import_booking_env.py](test_import_booking_env.py) | 离线回归测试，不发送真实消息或邀请 |
 
 `data/feishu/.auth-health.sqlite3` 保存保活状态和提醒记录，OAuth 凭证由 CLI 管理。逐字稿、Markdown、事件及本地索引位于 `data/feishu/`。迁移和备份时分别处理业务资料与凭证，避免将敏感内容随源码分发。
