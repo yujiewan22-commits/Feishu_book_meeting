@@ -62,10 +62,22 @@ def main() -> int:
     listen.add_argument("--seconds", type=positive_number, default=180, help="监听时长，默认 180 秒")
     listen.add_argument("--limit", type=positive_number, default=1, help="收到多少条事件后结束，默认 1 条")
     listen.add_argument("--topic", help="按会议主题精确匹配一场测试会")
+    archive = commands.add_parser("archive", help="每 10 分钟搜索新会议妙记并自动授权、导出和生成纪要")
+    target = archive.add_mutually_exclusive_group()
+    target.add_argument("--match", help="仅处理妙记标题包含该文字的会议")
+    target.add_argument("--all-meetings", action="store_true", help="不按标题筛选（默认）")
+    archive.add_argument("--since", help="首次轮询补漏起点，须含时区，如 2026-12-30T15:16:46+08:00")
+    archive.add_argument("--seconds", type=positive_number, help="限制发现窗口的秒数，默认持续轮询")
+    mode = archive.add_mutually_exclusive_group()
+    mode.add_argument("--poll", dest="poll", action="store_true", default=True, help="默认每 10 分钟轮询")
+    mode.add_argument("--events", dest="poll", action="store_false", help="仅用于事件联调，默认 900 秒")
+    archive.add_argument("--upload", action="store_true", help="将项目纪要写入对应的飞书多维表格")
+    archive.add_argument("--grant-manager", action="store_true", required=True,
+                         help="允许用当前用户给本应用授予匹配妙记的可管理权限")
 
     transcript = commands.add_parser("transcript", help="导出妙记逐字稿")
     transcript.add_argument("source", nargs="?", help="妙记链接或 minute_token，默认读取 FEISHU_MINUTE_SOURCE")
-    summary = commands.add_parser("summarize", help="用本地模型把逐字稿整理成会议纪要")
+    summary = commands.add_parser("summarize", help="使用 DeepSeek API 将逐字稿整理成会议纪要")
     summary.add_argument("source", type=Path, help="已导出的 TXT 逐字稿路径")
     summary.add_argument("--output", type=Path, help="纪要 Markdown 路径，默认保存在 data/feishu/meeting_minutes")
     pdf = commands.add_parser("pdf", help="将会议纪要 Markdown 排版成 PDF")
@@ -79,6 +91,9 @@ def main() -> int:
 
     try:
         load_settings()
+        if args.command == "archive":
+            from auto_archive import listen
+            return listen(args.match, args.seconds, args.upload, poll=args.poll, since=args.since)
         if args.command in ("booking", "预约会议"):
             from booking import execute
             return execute(args.action, getattr(args, "query", None))

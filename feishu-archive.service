@@ -1,0 +1,14 @@
+[Unit]
+Description=Feishu meeting minutes automatic archiving
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/feishu_meeting/Code
+ExecStart=%h/projects/feishu_meeting/Code/.venv/bin/python -B -u %h/projects/feishu_meeting/Code/feishumeeting_tool/main.py archive --poll --all-meetings --grant-manager --upload
+Restart=on-failure
+RestartSec=120
+TimeoutStopSec=90
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -7,14 +7,15 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 import requests
+from dotenv import dotenv_values
 
 from feishu import DATA_DIR, minute_link, minute_token
 
 
-OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
-DEFAULT_MODEL = "qwen3:32b"
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_CONFIG = Path(__file__).with_name(".env.deepseek")
+DEFAULT_MODEL = "deepseek-flash"
 CHUNK_SIZE = 12_000
-CONTEXT_SIZE = 24_576
 PREVIOUS_DRAFT_LIMIT = 6_500
 PROSE_BATCH_SIZE = 2_200
 MAX_ACTIONS = 5
@@ -191,43 +192,58 @@ def validate_summary(result: object, schema: dict = SUMMARY_SCHEMA) -> None:
         for item in result:
             validate_summary(item, schema["items"])
     elif kind != "string" or not isinstance(result, str) or ("enum" in schema and result not in schema["enum"]):
-        raise ValueError("本地模型返回的纪要格式不完整，请重试")
+        raise ValueError("DeepSeek 返回的纪要格式不完整，请重试")
+
+
+class DeepSeekConfigError(ValueError):
+    """Configuration, billing or permission problem. Repeating the transcript will not help."""
+
+
+def deepseek_settings() -> tuple[str, str]:
+    # Read only for summaries. Keep the key out of the environment inherited by Feishu CLI.
+    cfg = dotenv_values(DEEPSEEK_CONFIG, interpolate=False)
+    key = (cfg.get("DEEPSEEK_API_KEY") or "").strip()
+    model = (cfg.get("DEEPSEEK_MODEL") or DEFAULT_MODEL).strip()
+    if not key or not key.isascii() or not key.isprintable() or " " in key:
+        raise DeepSeekConfigError("请在 feishumeeting_tool/.env.deepseek 中填写有效的 DEEPSEEK_API_KEY")
+    if not re.fullmatch(r"deepseek-[a-z0-9.-]+", model):
+        raise DeepSeekConfigError("请检查 .env.deepseek 中的 DEEPSEEK_MODEL")
+    return key, model
 
 
 def request_summary(session: requests.Session, model: str, prompt: str, schema: dict = SUMMARY_SCHEMA) -> dict:
-    try:
-        reply = session.post(OLLAMA_CHAT_URL, json={
-            "model": model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
-            "stream": False,
-            "think": False,
-            "format": schema,
-            "options": {"temperature": 0.1, "num_ctx": CONTEXT_SIZE, "num_predict": 3000},
-            "keep_alive": "2m",
-        }, timeout=(5, 600), allow_redirects=False)
-    except requests.RequestException as error:
-        raise ValueError(f"本地 Ollama 无法完成生成（{type(error).__name__}），请确认服务已启动") from error
-    if reply.status_code != 200:
-        message = f"本地 Ollama 请求失败（HTTP {reply.status_code}，模型 {model}）"
-        if reply.status_code == 404:
-            message += "，请确认模型已安装"
-        raise ValueError(message)
-    try:
-        payload = reply.json()
-    except ValueError as error:
-        raise ValueError("本地模型没有返回 JSON 响应") from error
-    if not isinstance(payload, dict):
-        raise ValueError("本地模型响应格式无效")
-    if payload.get("done_reason") == "length":
-        raise ValueError("本地模型输出达到长度上限，请重试")
-    try:
-        result = json.loads(payload["message"]["content"])
-    except (ValueError, KeyError, TypeError) as error:
-        raise ValueError("本地模型没有返回完整的纪要，请重试") from error
-    validate_summary(result, schema)
-    if "overview" in result and not result["overview"].strip():
-        raise ValueError("本地模型返回的纪要不完整，请重试")
-    return result
+    # DeepSeek JSON Output accepts json_object. Supply each stage's actual JSON schema in text.
+    instructions = SYSTEM_PROMPT + "\n本次只返回一个满足以下 JSON Schema 的 JSON 对象。不要返回 Schema 本身或代码围栏。\n"
+    instructions += json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    body = {
+        "model": model,
+        "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+        "thinking": {"type": "disabled"},
+        "temperature": 0.1, "stream": False, "max_tokens": 8192,
+    }
+    for attempt in range(2):
+        try:
+            reply = session.post(DEEPSEEK_URL, json=body, timeout=(10, 600), allow_redirects=False)
+        except requests.RequestException as error:
+            raise ValueError(f"DeepSeek 请求失败（{type(error).__name__}）") from None
+        if reply.status_code in (400, 401, 402, 403, 404, 422):
+            raise DeepSeekConfigError(f"DeepSeek HTTP {reply.status_code}，请检查密钥、余额、模型和请求参数")
+        if reply.status_code != 200:
+            raise ValueError(f"DeepSeek 请求失败（HTTP {reply.status_code}）")
+        try:
+            choice = reply.json()["choices"][0]
+            if choice.get("finish_reason") != "stop":
+                raise ValueError
+            result = json.loads(choice["message"]["content"])
+            validate_summary(result, schema)
+            if "overview" in result and not result["overview"].strip():
+                raise ValueError
+            return result
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            if attempt:
+                raise ValueError("DeepSeek 两次返回空白、不完整或格式不符的 JSON") from None
+            body["messages"][0]["content"] = instructions + "\n请严格按字段要求重新输出完整的 JSON 对象。"
 
 
 def previous_minutes(parts: list[dict]) -> str:
@@ -311,7 +327,7 @@ def write_topic_paragraphs(session: requests.Session, model: str, topics: list[d
         if (len(response["topics"]) != len(batch)
                 or paragraphs.keys() != {entry["id"] for entry in batch}
                 or not all(paragraphs.values())):
-            raise ValueError("本地模型未返回完整的议题正文，请重试")
+            raise ValueError("DeepSeek 未返回完整的议题正文，请重试")
         written.extend({"title": entry["title"], "paragraphs": paragraphs[entry["id"]]} for entry in batch)
     return written
 
@@ -342,13 +358,15 @@ def summarize_metadata(session: requests.Session, model: str, title: str, minute
     return request_summary(session, model, prompt, MEETING_METADATA_SCHEMA)
 
 
-def generate_summary(body: str, title: str, model: str) -> dict:
+def generate_summary(body: str, title: str) -> dict:
+    key, model = deepseek_settings()
     formatted = re.sub(SPEAKER_HEADER + r"\n", lambda turn: f"[{turn[2]}] {turn[1].strip()}： ",
                        body, flags=re.MULTILINE)
     chunks = split_transcript(formatted)
     context = f"已知会议主题：{title or '未提供'}\n\n"
     with requests.Session() as session:
         session.trust_env = False
+        session.headers["Authorization"] = f"Bearer {key}"
         parts = []
         for index, chunk in enumerate(chunks, start=1):
             print(f"正在整理转写第 {index}/{len(chunks)} 段", flush=True)
@@ -435,16 +453,18 @@ def render_summary(result: dict, body: str, metadata: dict[str, str], link: str,
     return "\n".join(lines) + "\n"
 
 
-def summarize_transcript(source: Path, output: Path | None = None) -> Path:
+def summarize_transcript(source: Path, output: Path | None = None, *,
+                         minute_info: dict[str, str] | None = None) -> Path:
     source = source.expanduser().resolve()
     destination = (output or DATA_DIR / "meeting_minutes" / f"{source.stem}.md").expanduser().resolve()
     if destination.suffix.lower() != ".md" or destination == source:
         raise ValueError("会议纪要输出应为独立的 .md 文件")
     body, link = read_transcript(source)
     metadata = find_meeting_metadata(source, link)
+    if minute_info:
+        metadata.update({k: v for k, v in minute_info.items() if v})
     link = link or metadata.get("link", "")
-    model = os.getenv("FEISHU_SUMMARY_MODEL", "").strip() or DEFAULT_MODEL
-    summary = generate_summary(body, metadata.get("title", ""), model)
+    summary = generate_summary(body, metadata.get("title", ""))
     document = render_summary(summary, body, metadata, link, source, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".meeting-minutes-") as staging:
