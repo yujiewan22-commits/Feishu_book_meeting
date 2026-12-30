@@ -1,580 +1,148 @@
 import argparse
-import json
-from datetime import datetime
-from zoneinfo import ZoneInfo
-
-import lark_oapi as lark
-from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
-
-from auth.user_auth import UserAuth
-from config import (
-    APP_ID_B,
-    APP_SECRET_B,
-    TIMEZONE,
-    validate_a_config,
-    validate_b_config,
-)
-from services.dify_service import (
-    DifyService
-)
-from services.booking_service import BookingService
-from services.message_service import send_text_to_chat
-from services.related_user_service import RelatedUserService
-from state.state_manager import StateManager
-
-
-state_manager = StateManager()
-booking_service = BookingService()
-dify_service = DifyService()
-
-def parse_local_time(text: str) -> datetime:
-    dt = datetime.strptime(text.strip(), "%Y-%m-%d %H:%M")
-    return dt.replace(tzinfo=ZoneInfo(TIMEZONE))
-
-
-def handle_booking_message(
-    *,
-    chat_id: str,
-    sender_open_id: str,
-    text: str,
-):
-    """
-    B 企业机器人会议预约核心流程。
-
-    新流程：
-
-    用户消息
-        ↓
-    Dify 提取本轮会议字段
-        ↓
-    合并到 BookingState
-        ↓
-    StateManager 判断还缺什么
-        ↓
-    缺字段：继续询问
-        ↓
-    ready：正式创建会议
-    """
-
-    text = (
-        text.strip()
-    )
-
-    # ========================================================
-    # 空消息
-    # ========================================================
-
-    if not text:
-
-        return
-
-
-    state = (
-        state_manager
-        .get(
-            sender_open_id
-        )
-    )
-
-
-    # ========================================================
-    # 取消预约
-    # ========================================================
-
-    if text in {
-        "取消",
-        "取消预约",
-        "cancel",
-    }:
-
-        state_manager.reset(
-            sender_open_id
-        )
-
-        send_text_to_chat(
-            chat_id,
-            "已取消本次预约。",
-        )
-
-        return
-
-
-    # ========================================================
-    # 启动预约流程
-    #
-    # 固定控制命令由 Python 直接处理，
-    # 不需要调用 Dify。
-    # ========================================================
-
-    if text in {
-        "预约会议",
-        "预约",
-        "book",
-    }:
-
-        state_manager.start(
-            sender_open_id
-        )
-
-        send_text_to_chat(
-            chat_id,
-            "请输入会议主题、开始时间、结束时间等信息。",
-        )
-
-        return
-
-
-    # ========================================================
-    # idle
-    #
-    # 当前仍保持原有业务规则：
-    # 必须先发送“预约会议”进入预约流程。
-    # ========================================================
-
-    if (
-        state.step
-        == "idle"
-    ):
-
-        send_text_to_chat(
-            chat_id,
-            "发送“预约会议”开始预约；"
-            "发送“取消”可随时退出。",
-        )
-
-        return
-
-
-    # ========================================================
-    # 调用 Dify
-    #
-    # 无论当前缺 title / start / end，
-    # 都让 Dify 理解用户当前这一轮自然语言。
-    # ========================================================
-
-    try:
-
-        parsed = (
-            dify_service
-            .parse_booking_message(
-                text=text,
-                current_state=state,
-                user_id=sender_open_id,
-            )
-        )
-
-    except Exception as e:
-
-        # Dify 调用失败不清空状态。
-        #
-        # 已经收集的 title / start / end
-        # 仍然保留，用户可以稍后继续。
-        print(
-            "[Dify] "
-            f"解析失败：{e}"
-        )
-
-        send_text_to_chat(
-            chat_id,
-            "暂时无法理解这条会议信息，并联系开发者"
-            "请稍后重新发送。",
-        )
-
-        return
-
-
-    print(
-        "[Dify] "
-        f"parsed={parsed}"
-    )
-
-
-    # ========================================================
-    # 合并 Dify 本轮解析结果
-    # ========================================================
-
-    state = (
-        state_manager
-        .merge_parsed(
-            sender_open_id,
-            parsed,
-        )
-    )
-
-
-    print(
-        "[State] "
-        f"{state}"
-    )
-
-
-    # ========================================================
-    # title
-    #
-    # 当前还缺会议主题。
-    # ========================================================
-
-    if (
-        state.step
-        == "title"
-    ):
-
-        send_text_to_chat(
-            chat_id,
-            "请告诉我会议主题。",
-        )
-
-        return
-
-
-    # ========================================================
-    # start
-    #
-    # 当前还缺会议开始时间。
-    # ========================================================
-
-    if (
-        state.step
-        == "start"
-    ):
-
-        send_text_to_chat(
-            chat_id,
-            "请告诉我会议开始时间。",
-        )
-
-        return
-
-
-    # ========================================================
-    # end
-    #
-    # 当前还缺会议结束时间。
-    #
-    # 用户既可以说：
-    # - 晚上九点
-    # - 21:00
-    # - 一个小时
-    #
-    # 由 Dify 根据 current_step / current_start_text 理解。
-    # ========================================================
-
-    if (
-        state.step
-        == "end"
-    ):
-
-        send_text_to_chat(
-            chat_id,
-            "请告诉我会议结束时间"
-            "或会议时长。",
-        )
-
-        return
-
-
-    # ========================================================
-    # ready
-    #
-    # title / start_text / end_text 均已完整。
-    # ========================================================
-
-    if (
-        state.step
-        != "ready"
-    ):
-
-        return
-
-
-    # ========================================================
-    # 最终时间格式校验
-    #
-    # Dify 负责理解自然语言，
-    # Python 仍然负责验证业务输入是否合法。
-    # ========================================================
-
-    try:
-
-        start_at = (
-            parse_local_time(
-                state.start_text
-            )
-        )
-
-    except ValueError:
-
-        # 开始时间解析异常，dify输出为空
-        # 只清空 start，不清空整次预约。
-        state.start_text = ""
-
-        state_manager.refresh_step(
-            sender_open_id
-        )
-
-        send_text_to_chat(
-            chat_id,
-            "开始时间解析失败，"
-            "请重新告诉我会议开始时间。",
-        )
-
-        return
-
-
-    try:
-
-        end_at = (
-            parse_local_time(
-                state.end_text
-            )
-        )
-
-    except ValueError:
-
-        # 结束时间解析异常，
-        # 只重新收集结束时间。
-        state.end_text = ""
-
-        state_manager.refresh_step(
-            sender_open_id
-        )
-
-        send_text_to_chat(
-            chat_id,
-            "结束时间解析失败，"
-            "请重新告诉我会议结束时间"
-            "或会议时长。",
-        )
-
-        return
-
-
-    # ========================================================
-    # 时间先后关系检查
-    # ========================================================
-
-    if (
-        end_at
-        <= start_at
-    ):
-
-        # 只重新要求结束时间，
-        # 已经确认的主题和开始时间保留。
-        state.end_text = ""
-
-        state_manager.refresh_step(
-            sender_open_id
-        )
-
-        send_text_to_chat(
-            chat_id,
-            "结束时间必须晚于开始时间，"
-            "请重新告诉我会议结束时间"
-            "或会议时长。",
-        )
-
-        return
-
-
-    # ========================================================
-    # 正式进入会议创建
-    # ========================================================
-
-    send_text_to_chat(
-        chat_id,
-        "正在识别身份并创建会议，"
-        "请稍候……",
-    )
-
-
-    try:
-
-        result = (
-            booking_service
-            .create_booking(
-                booker_open_id=
-                    sender_open_id,
-
-                title=
-                    state.title,
-
-                start_at=
-                    start_at,
-
-                end_at=
-                    end_at,
-            )
-        )
-
-
-        event = (
-            result[
-                "event"
-            ]
-        )
-
-
-        related_user = (
-            result[
-                "related_user"
-            ]
-        )
-
-
-        # ====================================================
-        # 预约成功
-        # ====================================================
-
-        send_text_to_chat(
-            chat_id,
-
-            "✅ 会议预约成功\n"
-
-            f"主题："
-            f"{state.title}\n"
-
-            f"开始："
-            f"{state.start_text}\n"
-
-            f"结束："
-            f"{state.end_text}\n"
-
-            f"参与人："
-            f"{related_user['name']}\n"
-
-            f"日程链接："
-            f"{event.get('app_link', '')}",
-        )
-
-
-        state_manager.reset(
-            sender_open_id
-        )
-
-
-    except Exception as e:
-
-        state_manager.reset(
-            sender_open_id
-        )
-
-        send_text_to_chat(
-            chat_id,
-
-            "❌ 会议预约失败\n"
-
-            f"{e}\n\n"
-
-            "本次状态已重置，"
-            "请发送“预约会议”重新开始。",
-        )
-
-    return
-
-
-def on_message(data: P2ImMessageReceiveV1) -> None:
-    try:
-        event = data.event
-        message = event.message
-        sender = event.sender
-
-        if getattr(message, "message_type", "") != "text":
+import getpass
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from feishu import FeishuCLI, app_credentials, load_settings, minute_link
+from meeting_events import listen_for_meetings
+from meeting_summary import summarize_transcript
+
+
+def positive_number(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("请输入大于 0 的整数")
+    return number
+
+
+def setup_application(cli: FeishuCLI, app_id: str | None) -> None:
+    if app_id:
+        if not sys.stdin.isatty():
+            raise ValueError("请在 PyCharm Terminal 中运行 setup --app-id，以便安全输入 App Secret")
+        secret = getpass.getpass("App Secret: ")
+        if not secret.strip():
+            raise ValueError("App Secret 不能为空")
+    else:
+        app_id, secret = app_credentials()
+        if not app_id and not secret.strip():
+            cli.run("config", "init", "--brand", "feishu", "--new")
             return
+        if not app_id or not secret.strip():
+            raise ValueError("请在 feishumeeting_tool/.env 中同时填写 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
 
-        sender_open_id = sender.sender_id.open_id
-        chat_id = message.chat_id
-        text = (json.loads(message.content).get("text") or "").strip()
-
-        if not sender_open_id or not chat_id:
-            return
-
-        handle_booking_message(
-            chat_id=chat_id,
-            sender_open_id=sender_open_id,
-            text=text,
-        )
-
-    except Exception as e:
-        print(f"[MessageHandler] error: {e}")
-
-
-def run_bot():
-    validate_a_config()
-    validate_b_config()
-
-    user = UserAuth().get_user_info()
-    print(f"[A User] {user.get('name')} {user.get('open_id')}")
-
-    handler = (
-        lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(on_message)
-        .build()
-    )
-
-    ws_client = lark.ws.Client(
-        APP_ID_B,
-        APP_SECRET_B,
-        event_handler=handler,
-        log_level=lark.LogLevel.INFO,
-    )
-
-    print("[Bot] B 企业机器人长连接启动。")
-    ws_client.start()
-
-
-def cmd_auth(_args):
-    UserAuth().login()
-
-
-def cmd_whoami(_args):
-    print(
-        json.dumps(
-            UserAuth().get_user_info(),
-            ensure_ascii=False,
-            indent=2,
-        )
+    if "\n" in secret or "\r" in secret:
+        raise ValueError("App Secret 应填写为单行")
+    cli.run(
+        "config", "init", "--brand", "feishu", "--app-id", app_id,
+        "--app-secret-stdin", input_text=secret + "\n",
     )
 
 
-def cmd_search(args):
-    print(
-        json.dumps(
-            RelatedUserService().search(args.query),
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+def main() -> int:
+    parser = argparse.ArgumentParser(description="飞书会议预约、妙记采集与归档")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("status", help="查看 CLI 版本和应用身份配置")
+    keepalive = commands.add_parser("auth-keepalive", aliases=["授权保活"], help="检查并续期妙记用户授权，失效时通知")
+    keepalive.add_argument("--watch", action="store_true", help="启动后持续运行，每 30 分钟检查一次")
+    keepalive.add_argument("--force", action="store_true", help="本次立即调用只读用户接口验证身份")
+    keepalive.add_argument("--no-notify", action="store_true", help="只检查和续期，不发送飞书通知")
+    commands.add_parser("auth-test-notify", aliases=["测试授权提醒"], help="向提醒接收人发送一条飞书测试消息")
+    booking = commands.add_parser("booking", aliases=["预约会议"], help="B 企业机器人预约 A 企业日历会议")
+    actions = booking.add_subparsers(dest="action", required=True)
+    actions.add_parser("status", help="检查 A 企业用户授权和预约组件配置")
+    actions.add_parser("whoami", help="查看当前 A 企业日历用户")
+    actions.add_parser("auth", help="在妙记用户原有授权范围上补充预约权限")
+    actions.add_parser("run", help="启动预约机器人和共享授权保活")
+    actions.add_parser("search", help="查询 A 企业通讯录中的关联组织成员").add_argument("query")
+    setup = commands.add_parser("setup", help="读取组件 .env 绑定应用，或创建飞书 CLI 测试应用")
+    setup.add_argument("--app-id", help="绑定已有的飞书自建应用")
+    listen = commands.add_parser("listen", help="通过飞书应用长连接接收企业会议结束事件")
+    listen.add_argument("--seconds", type=positive_number, default=180, help="监听时长，默认 180 秒")
+    listen.add_argument("--limit", type=positive_number, default=1, help="收到多少条事件后结束，默认 1 条")
+    listen.add_argument("--topic", help="按会议主题精确匹配一场测试会")
 
+    transcript = commands.add_parser("transcript", help="导出妙记逐字稿")
+    transcript.add_argument("source", nargs="?", help="妙记链接或 minute_token，默认读取 FEISHU_MINUTE_SOURCE")
+    summary = commands.add_parser("summarize", help="用本地模型把逐字稿整理成会议纪要")
+    summary.add_argument("source", type=Path, help="已导出的 TXT 逐字稿路径")
+    summary.add_argument("--output", type=Path, help="纪要 Markdown 路径，默认保存在 data/feishu/meeting_minutes")
+    pdf = commands.add_parser("pdf", help="将会议纪要 Markdown 排版成 PDF")
+    pdf.add_argument("source", type=Path, help="会议纪要 Markdown 路径")
+    pdf.add_argument("--output", type=Path, help="PDF 输出路径，默认与 Markdown 同名同目录")
+    upload = commands.add_parser("upload", aliases=["上传多维表格"], help="上传多维表格，跳过已有妙记",
+                                 description="按妙记链接查重，只为未收录的妙记新建记录并上传 PDF。")
+    upload.add_argument("sources", type=Path, nargs="+", help="一个或多个会议纪要 Markdown 路径")
+    upload.add_argument("--project", choices=("阿城", "生产"), help="仅上传指定项目的会议纪要")
+    args = parser.parse_args()
 
-def cmd_logout(_args):
-    UserAuth().logout_local()
-
-
-def build_parser():
-    parser = argparse.ArgumentParser(
-        description="B 企业机器人交互 + A 企业用户身份创建跨组织会议"
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser("auth")
-    p.set_defaults(func=cmd_auth)
-
-    p = sub.add_parser("whoami")
-    p.set_defaults(func=cmd_whoami)
-
-    p = sub.add_parser("search")
-    p.add_argument("query")
-    p.set_defaults(func=cmd_search)
-
-    p = sub.add_parser("logout-local")
-    p.set_defaults(func=cmd_logout)
-
-    p = sub.add_parser("run")
-    p.set_defaults(func=lambda _args: run_bot())
-
-    return parser
+    try:
+        load_settings()
+        if args.command in ("booking", "预约会议"):
+            from booking import execute
+            return execute(args.action, getattr(args, "query", None))
+        if args.command in ("auth-test-notify", "测试授权提醒"):
+            from auth_manager import send_test_notice
+            send_test_notice()
+            return 0
+        if args.command in ("auth-keepalive", "授权保活"):
+            from auth_manager import run_keepalive
+            return run_keepalive(watch=args.watch, force=args.force, notify=not args.no_notify)
+        if args.command == "listen":
+            listen_for_meetings(seconds=args.seconds, limit=args.limit, topic=args.topic)
+            return 0
+        if args.command == "summarize":
+            path = summarize_transcript(args.source, args.output)
+            print(f"已保存会议纪要\n{path}")
+            return 0
+        if args.command == "pdf":
+            try:
+                from meeting_pdf import render_pdf
+            except ModuleNotFoundError as error:
+                raise ValueError("PDF 生成需要 ReportLab，请在项目虚拟环境安装 requirements.txt") from error
+            print(f"已保存会议纪要 PDF\n{render_pdf(args.source, args.output)}")
+            return 0
+        if args.command in ("upload", "上传多维表格"):
+            try:
+                from upload_bitable import upload_minutes
+            except ModuleNotFoundError as error:
+                raise ValueError("上传需要 ReportLab，请在项目虚拟环境安装 requirements.txt") from error
+            failed = False
+            matched = 0
+            for source in args.sources:
+                try:
+                    result = upload_minutes(source, project_filter=args.project)
+                    if result is not None:
+                        matched += 1
+                        print(f"{source.name}\n{result}", flush=True)
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(f"{source.name}：{error}", file=sys.stderr)
+                    failed = True
+            if args.project:
+                print(f"{args.project}项目处理完成 {matched} 份（含已存在的记录）")
+            return int(failed)
+        cli = FeishuCLI()
+        match args.command:
+            case "setup":
+                setup_application(cli, args.app_id)
+            case "transcript":
+                source = args.source or os.getenv("FEISHU_MINUTE_SOURCE", "")
+                link = minute_link(source)
+                path = cli.export_transcript(link)
+                print(f"逐字稿（{path.stat().st_size} 字节）\n{path}\n妙记链接：{link}")
+            case _:
+                cli.run("--version")
+                cli.run("whoami", "--as", "bot")
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
 
 
 if __name__ == "__main__":
-    args = build_parser().parse_args()
-    args.func(args)
+    raise SystemExit(main())
